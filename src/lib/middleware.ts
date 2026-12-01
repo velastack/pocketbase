@@ -17,6 +17,7 @@ import {
 } from '@velastack/kit';
 import { verifyApiKey } from './api-key.js';
 import { authRefresh } from './auth-refresh.js';
+import { SESSION_COOKIE, sessionCookieValue, sessionExpiry } from './session.js';
 
 type UserAuthConfig = {
 	protectedRoutes?: string[] | null;
@@ -510,6 +511,14 @@ export const handlePocketbase = (config: UserConfig) => {
 		resolvedConfig.adminPath = resolvedConfig.pocketbaseUrl + '/';
 	}
 
+	/** The attributes `pb_auth` is written with, as the generated sign-in pages do. */
+	const sessionCookie = {
+		path: '/',
+		httpOnly: true,
+		sameSite: 'lax',
+		secure: !isDevMode
+	} as const;
+
 	const handle: HandleConfig = async ({ event, resolve }) => {
 		// Handle admin URLs
 		if (event.url.pathname.startsWith(resolvedConfig.adminPath)) {
@@ -571,16 +580,27 @@ export const handlePocketbase = (config: UserConfig) => {
 		const address = clientAddress(event);
 		forwardClientAddress(pb, address);
 
-		let shouldClearCookie = false;
+		// What the response does with the session cookie: nothing when the request
+		// brought none.
+		let session: 'none' | 'renewed' | 'ended' = 'none';
 		pb.authStore.loadFromCookie(event.request.headers.get('cookie') || '');
 
 		if (pb.authStore.isValid) {
 			try {
 				await pb.collection('users').authRefresh();
+				session = 'renewed';
 			} catch (e) {
 				pb.authStore.clear();
-				shouldClearCookie = true;
+				session = 'ended';
 			}
+		} else if (pb.authStore.token) {
+			// An expired token: `isValid` is false, so it was never refreshed, and it
+			// used to stay in the store. The SDK then sent it as `Authorization` on
+			// every call the route made, and PocketBase answers 401 to any request
+			// that carries a token it cannot accept, sign-in and password reset
+			// included. The visitor was locked out until the cookie was gone.
+			pb.authStore.clear();
+			session = 'ended';
 		}
 
 		// Setup admin client
@@ -703,17 +723,9 @@ export const handlePocketbase = (config: UserConfig) => {
 				} catch {}
 			}
 
+			// No `maxAge`: `exportToCookie` has the cookie expire with its token.
 			pb.authStore.save(data.token, user);
-			res.headers.set(
-				'set-cookie',
-				pb.authStore.exportToCookie({
-					path: '/',
-					httpOnly: true,
-					sameSite: 'lax',
-					secure: !isDevMode,
-					maxAge: 60 * 60 * 24 * 30
-				})
-			);
+			res.headers.set('set-cookie', pb.authStore.exportToCookie(sessionCookie));
 
 			return res;
 		}
@@ -795,12 +807,23 @@ export const handlePocketbase = (config: UserConfig) => {
 		// @ts-ignore
 		event.locals.admin = admin;
 
+		// Keep the cookie in step with the store: the refreshed token with its own
+		// expiry, so a session lasts as long as it is used, or nothing once the
+		// session is over. This goes through the event's cookies, before `resolve`,
+		// so that a route which signs the visitor in or out has the last word: its
+		// own `pb_auth` replaces this one. Written onto the response afterwards,
+		// this one would win, and a logout would sign the visitor straight back in.
+		if (session === 'renewed') {
+			event.cookies.set(SESSION_COOKIE, sessionCookieValue(pb.authStore), {
+				...sessionCookie,
+				expires: sessionExpiry(pb.authStore.token)
+			});
+		} else if (session === 'ended') {
+			event.cookies.delete(SESSION_COOKIE, sessionCookie);
+		}
+
 		// Handle all other requests
 		const res = await resolve(event);
-
-		if (shouldClearCookie) {
-			res.headers.set('Set-Cookie', 'pb_auth=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT;');
-		}
 
 		// In dev, a 404 on a page `vela` can generate is almost always a page the
 		// user has yet to create, not a broken link. Say which command creates it.

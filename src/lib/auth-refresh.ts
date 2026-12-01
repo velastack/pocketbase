@@ -16,6 +16,9 @@ export const authRefresh = async (config: Config, event: RequestEvent) => {
 		} catch (e) {
 			pb.authStore.clear();
 		}
+	} else if (pb.authStore.token) {
+		// An expired token is not refreshed, and must not go back out as is.
+		pb.authStore.clear();
 	}
 
 	const response = new Response('OK');

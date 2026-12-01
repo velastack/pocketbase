@@ -46,6 +46,10 @@ The middleware sets `event.locals.pb` (per-request user client) and `event.local
 
 Both have the SDK's auto-cancellation turned off. It aborts a pending request when another one to the same endpoint starts, which suits a browser re-running a search as someone types, but on the server it made a `Promise.all` of several `create` calls to one collection fail with "The request was aborted". Overlapping requests on `locals.pb` and `locals.admin` all run to completion.
 
+The visitor's session is the `pb_auth` cookie. On every request the middleware refreshes its token and writes the cookie again, with the new token and that token's expiry, so a session ends when it has gone unused for the `users` collection's token duration (5 days by default), not that long after sign-in. A cookie whose token has expired, or which PocketBase no longer accepts, is cleared, and `locals.pb` starts signed out. The cookie is written through `event.cookies` before the route runs, so a route that sets or deletes `pb_auth` itself (sign-in, logout) has the last word.
+
+Code that signs a visitor in should give the cookie its token's expiry and no longer `maxAge`. PocketBase answers 401 to any request that carries an expired token, sign-in and password reset included, so a cookie that outlives its token must never be sent on.
+
 The superuser signs in once per process, straight against `pocketbaseUrl` with the global fetch, and the session is refreshed an hour before it expires. Its calls on `event.locals.admin` carry the visitor's address in `X-Forwarded-For`, but the sign-in itself never does, so PocketBase does not record the superuser as logging in from wherever a visitor happened to be.
 
 It does not read the app's name or URL from PocketBase settings. VelaStack apps keep those in code, in `src/lib/site.ts`, and `vela dev` / `vela deploy` copy the name into PocketBase's `meta.appName` for its own emails. Before 0.3.0 the middleware also set `event.locals.meta` from PocketBase's settings; import `site` from `#lib/site.js` instead.
