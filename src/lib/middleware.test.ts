@@ -497,6 +497,72 @@ describe('handlePocketbase signs the superuser in directly', () => {
 		expect(upstreamCalls('/auth-refresh')).toHaveLength(0);
 		expect(upstreamCalls('/auth-with-password')).toHaveLength(2);
 		expect(event.locals.admin.authStore.isValid).toBe(true);
+		// PocketBase turns a sign-in down when a token it cannot accept comes with it
+		for (const [, init] of upstreamCalls('/auth-with-password')) {
+			expect(new Headers(init?.headers).has('authorization')).toBe(false);
+		}
+	});
+
+	it('signs in with the password when the refresh is refused, without the refused token', async () => {
+		tokens = [makeToken(30 * 60)];
+		const handle = handlePocketbase(config);
+		await runHandle(handle, makeEvent('/', '/'));
+		upstream.mockImplementation(async (input: URL | RequestInfo) =>
+			String(input).endsWith('/auth-refresh')
+				? Response.json(
+						{ status: 401, message: 'Missing or invalid authentication.' },
+						{ status: 401 }
+					)
+				: Response.json({ token: makeToken(24 * 60 * 60), record })
+		);
+
+		const event = makeEvent('/', '/');
+		await runHandle(handle, event);
+
+		expect(upstreamCalls('/auth-refresh')).toHaveLength(1);
+		const [, signIn] = upstreamCalls('/auth-with-password');
+		expect(new Headers(signIn?.[1]?.headers).has('authorization')).toBe(false);
+		expect(event.locals.admin.authStore.isValid).toBe(true);
+	});
+
+	it('does not sign in on every request once PocketBase has rejected the credentials', async () => {
+		upstream.mockImplementation(async () =>
+			Response.json({ status: 400, message: 'Failed to authenticate.', data: {} }, { status: 400 })
+		);
+		vi.spyOn(console, 'log').mockImplementation(() => {});
+		const handle = handlePocketbase(config);
+		const now = Date.now();
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+		for (let i = 0; i < 5; i++) {
+			const event = makeEvent('/', '/');
+			const { res } = await runHandle(handle, event);
+			expect(res.status).toBe(200);
+			expect(event.locals.admin.authStore.token).toBe('');
+		}
+		expect(upstreamCalls('/auth-with-password')).toHaveLength(1);
+
+		// and tries again a little later, in case they have been put right
+		clock.mockReturnValue(now + 11_000);
+		await runHandle(handle, makeEvent('/', '/'));
+		expect(upstreamCalls('/auth-with-password')).toHaveLength(2);
+	});
+
+	it('tries again on the next request when PocketBase was not there to ask', async () => {
+		upstream.mockImplementation(async () => {
+			throw new TypeError('fetch failed');
+		});
+		vi.spyOn(console, 'log').mockImplementation(() => {});
+		const handle = handlePocketbase(config);
+
+		await runHandle(handle, makeEvent('/', '/'));
+		upstream.mockImplementation(async () =>
+			Response.json({ token: makeToken(24 * 60 * 60), record })
+		);
+		const event = makeEvent('/', '/');
+		await runHandle(handle, event);
+
+		expect(event.locals.admin.authStore.isValid).toBe(true);
 	});
 
 	it('shares one sign-in across a burst of requests', async () => {
@@ -886,6 +952,181 @@ describe('handlePocketbase keeps the session cookie in step with its token', () 
 			expect(cookie).toContain(`; Expires=${expiryOf(signedIn)}`);
 			expect(cookie).not.toMatch(/max-age/i);
 		});
+
+		/** The sign-in request of the SDK's OAuth2 popup flow, with PocketBase behind `event.fetch`. */
+		const oauthSignIn = (body: string, pocketbase: ReturnType<typeof vi.fn>) => {
+			const event = makeEvent('/api/collections/users/auth-with-oauth2', null);
+			const request = new Request(event.url, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body
+			});
+			return runHandle(handlePocketbase(config), {
+				...event,
+				request,
+				fetch: pocketbase as unknown as typeof fetch
+			} as RequestEvent);
+		};
+
+		/** A project with `oauth_accounts`, whose records cannot be written. */
+		const brokenBookkeeping = () =>
+			vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+				const url = String(input);
+				if (url.endsWith('/api/collections/oauth_accounts')) {
+					return Response.json({ id: 'c1', name: 'oauth_accounts' });
+				}
+				if (url.includes('/api/collections/oauth_accounts/records')) {
+					return init?.method === 'POST'
+						? Response.json({ status: 400, message: 'Failed to create record.' }, { status: 400 })
+						: Response.json({ page: 1, perPage: 1, totalItems: 0, items: [] });
+				}
+				return new Response('{}', { status: 404 });
+			});
+
+		it('still signs the visitor in when the provider account cannot be recorded', async () => {
+			// PocketBase has already signed them in. A value too long for its
+			// `oauth_accounts` field used to turn that into a 500.
+			vi.spyOn(console, 'error').mockImplementation(() => {});
+			const pocketbase = brokenBookkeeping();
+
+			const { res } = await oauthSignIn(
+				JSON.stringify({ provider: 'google', code: 'c' }),
+				pocketbase
+			);
+
+			expect(res.status).toBe(200);
+			expect(sessionIn(sessionCookies(res)[0]!)).toEqual({ token: signedIn, record });
+			expect(console.error).toHaveBeenCalled();
+		});
+
+		it('looks the provider account up by value, whatever the provider is called', async () => {
+			vi.spyOn(console, 'error').mockImplementation(() => {});
+			const pocketbase = brokenBookkeeping();
+
+			await oauthSignIn(JSON.stringify({ provider: 'x" || user != "', code: 'c' }), pocketbase);
+
+			const lookup = pocketbase.mock.calls
+				.map(([url]) => new URL(String(url), 'http://app.test'))
+				.find((url) => url.pathname.endsWith('/oauth_accounts/records'));
+			expect(lookup?.searchParams.get('filter')).toBe(
+				'user = "u1" && provider = "x\\" || user != \\""'
+			);
+		});
+
+		it.each([
+			['not JSON', '<xml/>'],
+			['JSON without a provider', '{}'],
+			['empty', '']
+		])("hands PocketBase's answer back when the body is %s", async (_name, body) => {
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () =>
+					Response.json({ status: 400, message: 'Something went wrong.' }, { status: 400 })
+				)
+			);
+
+			const { res } = await oauthSignIn(
+				body,
+				vi.fn(async () => new Response('{}', { status: 404 }))
+			);
+
+			expect(res.status).toBe(400);
+			expect(sessionCookies(res)).toHaveLength(0);
+		});
+	});
+
+	describe('more than one pb_auth cookie', () => {
+		it('takes the one that is still good', async () => {
+			// A browser sends every cookie of that name it holds, oldest first. A
+			// dead one in front (set for another path or domain, so no response to
+			// this one clears it) used to hide the live one for good.
+			const live = makeToken(60 * 60);
+			const refreshed = makeToken(5 * 24 * 60 * 60);
+			const pocketbase = makePocketbase([live], refreshed);
+			const cookie = [cookieHeader(makeToken(-60)), 'theme=dark', cookieHeader(live)].join('; ');
+			const event = withPocketbase(makeEvent('/', '/', { cookie }), pocketbase);
+
+			const { res } = await runHandle(handlePocketbase(config), event);
+
+			expect(event.locals.pb.authStore.token).toBe(refreshed);
+			expect(sessionIn(sessionCookies(res)[0]!)).toEqual({ token: refreshed, record });
+		});
+
+		it('clears the session when none of them is', async () => {
+			const cookie = [cookieHeader(makeToken(-60)), cookieHeader('garbage'), 'pb_auth='].join('; ');
+			const event = makeEvent('/', '/', { cookie });
+
+			const { res } = await runHandle(handlePocketbase(config), event);
+
+			expect(event.locals.pb.authStore.token).toBe('');
+			expect(sessionCookies(res)).toEqual([expect.stringMatching(/^pb_auth=; Max-Age=0;/)]);
+		});
+	});
+
+	describe('PocketBase does not answer the refresh', () => {
+		const unavailable = [
+			['is unreachable', async () => Promise.reject(new TypeError('fetch failed'))],
+			['fails', async () => Response.json({ message: 'Internal Error' }, { status: 500 })],
+			[
+				'is rate limiting',
+				async () => Response.json({ status: 429, message: 'Too Many Requests.' }, { status: 429 })
+			]
+		] as const;
+
+		beforeEach(() => {
+			vi.spyOn(console, 'error').mockImplementation(() => {});
+		});
+
+		it.each(unavailable)('keeps the cookie when PocketBase %s', async (_name, answer) => {
+			const event = {
+				...makeEvent('/', '/', { cookie: cookieHeader(makeToken(60 * 60)) }),
+				fetch: vi.fn(answer) as unknown as typeof fetch
+			} as RequestEvent;
+
+			const { res } = await runHandle(handlePocketbase(config), event);
+
+			expect(res.status).toBe(200);
+			// nobody's request, since nothing vouched for the cookie
+			expect(event.locals.pb.authStore.token).toBe('');
+			expect(event.locals.pb.authStore.record).toBeNull();
+			expect(sessionCookies(res)).toHaveLength(0);
+		});
+
+		it.each(unavailable)(
+			'asks to try a protected page again when PocketBase %s',
+			async (_name, answer) => {
+				const event = {
+					...makeEvent('/dashboard', '/(app)/dashboard', {
+						cookie: cookieHeader(makeToken(60 * 60))
+					}),
+					fetch: vi.fn(answer) as unknown as typeof fetch
+				} as RequestEvent;
+
+				const { res, resolve } = await runHandle(handlePocketbase(config), event);
+
+				expect(resolve).not.toHaveBeenCalled();
+				expect(res.status).toBe(503);
+				expect(res.headers.get('retry-after')).toBe('5');
+				expect(res.headers.has('set-cookie')).toBe(false);
+			}
+		);
+
+		it.each(unavailable)(
+			'leaves the refresh-token route cookie alone when PocketBase %s',
+			async (_name, answer) => {
+				const event = {
+					...makeEvent('/admin/api/refresh-token', null, {
+						cookie: cookieHeader(makeToken(60 * 60))
+					}),
+					fetch: vi.fn(answer) as unknown as typeof fetch
+				} as RequestEvent;
+
+				const { res } = await runHandle(handlePocketbase(config), event);
+
+				expect(res.status).toBe(503);
+				expect(res.headers.has('set-cookie')).toBe(false);
+			}
+		);
 	});
 
 	describe('the refresh-token route', () => {

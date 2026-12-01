@@ -2,6 +2,7 @@ import type { RequestEvent } from '@sveltejs/kit';
 import type { Handle } from '@sveltejs/kit/hooks';
 import PocketBase, {
 	SvelteKitAuthStore,
+	cookieParse,
 	isTokenExpired,
 	type RecordModel
 } from 'pocketbase-sveltekit';
@@ -17,7 +18,13 @@ import {
 } from '@velastack/kit';
 import { verifyApiKey } from './api-key.js';
 import { authRefresh } from './auth-refresh.js';
-import { SESSION_COOKIE, sessionCookieValue, sessionExpiry } from './session.js';
+import {
+	SESSION_COOKIE,
+	loadSession,
+	refusedByPocketbase,
+	sessionCookieValue,
+	sessionExpiry
+} from './session.js';
 
 type UserAuthConfig = {
 	protectedRoutes?: string[] | null;
@@ -143,13 +150,20 @@ type Caches = {
 	adminCookie: string | null;
 	/** The superuser sign-in or refresh in flight, so a burst shares one. */
 	adminAuth: Promise<string | null> | null;
+	/** When PocketBase last said the configured credentials are wrong. */
+	adminRejectedAt: number;
 	tables: Set<string>;
-	apiKeys: Record<string, { userId: string; keyId: string; token: string }>;
+	/**
+	 * The session each API key's user is impersonated with, by key id. Only the
+	 * session is kept: the key itself is looked up and checked on every request.
+	 */
+	apiKeys: Record<string, { userId: string; token: string }>;
 };
 
 const createCaches = (): Caches => ({
 	adminCookie: null,
 	adminAuth: null,
+	adminRejectedAt: 0,
 	tables: new Set(),
 	apiKeys: {}
 });
@@ -254,6 +268,12 @@ const parseApiKeyHeader = (header: string) => {
 	return { keyId, keySecret };
 };
 
+/** How long an API key's user is impersonated for, in seconds. */
+const API_KEY_SESSION_DURATION = 60 * 60;
+
+/** A new session is made this long before the cached one runs out, in seconds. */
+const API_KEY_SESSION_MARGIN = 5 * 60;
+
 const authorizeApiKey = async (
 	config: Config,
 	{
@@ -270,38 +290,43 @@ const authorizeApiKey = async (
 
 	const { keyId, keySecret } = parseApiKeyHeader(header);
 
-	if (caches.apiKeys[keyId]) {
-		// TODO: check if the key is expired
-		return caches.apiKeys[keyId];
-	}
-
+	// The key is read and its secret checked on every request, whatever is
+	// cached. A cache hit used to return before either: once a key had been
+	// used, its id alone was enough, with any secret, and a deleted key went on
+	// working.
 	const collection = pb.collection(config.api.apiKeys.collection);
-	const record = await collection.getOne(keyId);
+	let record;
+	try {
+		record = await collection.getOne(keyId);
+	} catch (error) {
+		delete caches.apiKeys[keyId];
+		throw error;
+	}
 
-	if (!record) {
+	const userId = record?.user as string;
+
+	if (!record || !userId || !verifyApiKey(record.key_hash, keySecret)) {
 		throw new Error('API key is not valid');
 	}
 
-	const isMatch = verifyApiKey(record.key_hash, keySecret);
-
-	if (!isMatch) {
-		throw new Error('API key is not valid');
-	}
-
-	const userId = record.user as string;
-
-	if (!userId) {
-		throw new Error('API key is not valid');
+	// The impersonation is what costs a round trip, so that is what is kept:
+	// for the same user, until shortly before it expires. It used to be kept
+	// for good, and an hour after its first use the key stopped working.
+	const cached = caches.apiKeys[keyId];
+	if (cached && cached.userId === userId && !isTokenExpired(cached.token, API_KEY_SESSION_MARGIN)) {
+		return { userId, keyId, token: cached.token };
 	}
 
 	// `impersonate` sends from a client of its own, without `pb.beforeSend`.
-	const impersonateClient = await pb.collection('users').impersonate(userId, 3600, {
-		fetch: event.fetch,
-		...(address ? { headers: { 'X-Forwarded-For': address } } : {})
-	});
+	const impersonateClient = await pb
+		.collection('users')
+		.impersonate(userId, API_KEY_SESSION_DURATION, {
+			fetch: event.fetch,
+			...(address ? { headers: { 'X-Forwarded-For': address } } : {})
+		});
 	const token = impersonateClient.authStore.token;
 
-	caches.apiKeys[keyId] = { userId, keyId, token };
+	caches.apiKeys[keyId] = { userId, token };
 	return { userId, keyId, token };
 };
 
@@ -371,8 +396,16 @@ const handleOAuthMetadata = async (config: Config, { event }: { event: RequestEv
 	});
 };
 
+/**
+ * Whether `pathname` is `base` or something below it. A bare prefix check
+ * also takes `/administrators` for the admin path and `/api/healthcheck` for
+ * `/api/health`: routes of the app's own, sent to PocketBase instead.
+ */
+const isUnder = (pathname: string, base: string) =>
+	pathname === base || pathname.startsWith(base.endsWith('/') ? base : `${base}/`);
+
 const isPocketbaseApiRoute = (pathname: string) => {
-	return pbRoutes.some((route) => pathname.startsWith(route));
+	return pbRoutes.some((route) => isUnder(pathname, route));
 };
 
 /**
@@ -403,8 +436,14 @@ const forwardClientAddress = (client: PocketBase, address: string | null) => {
 	};
 };
 
+/** How long signing in with a provider waits for the provider's avatar, in milliseconds. */
+const AVATAR_TIMEOUT = 5000;
+
 /** Refresh the superuser token this long before it expires, in seconds. */
 const SUPERUSER_REFRESH_WINDOW = 60 * 60;
+
+/** After PocketBase rejects the superuser credentials, wait this long to try again, in milliseconds. */
+const SUPERUSER_REJECTED_BACKOFF = 10_000;
 
 /**
  * The superuser's cookie for this request, signing in or refreshing when the
@@ -431,6 +470,13 @@ const superuserCookie = (config: Config, caches: Caches): Promise<string | null>
 	}
 	if (caches.adminAuth) return caches.adminAuth;
 
+	// Wrong credentials stay wrong until the app is configured again. Without
+	// this every request would sign in, fail and log, and each attempt costs
+	// PocketBase a password hash.
+	if (Date.now() - caches.adminRejectedAt < SUPERUSER_REJECTED_BACKOFF) {
+		return Promise.resolve(null);
+	}
+
 	const auth = (async () => {
 		const direct = new PocketBase(config.pocketbaseUrl, new SvelteKitAuthStore());
 		direct.autoCancellation(false);
@@ -440,10 +486,11 @@ const superuserCookie = (config: Config, caches: Caches): Promise<string | null>
 				try {
 					await direct.collection('_superusers').authRefresh();
 					return direct.authStore.exportToCookie();
-				} catch {
-					direct.authStore.clear();
-				}
+				} catch {}
 			}
+			// Refused or expired, the old token must not ride along on the sign-in:
+			// PocketBase turns the sign-in down with it.
+			direct.authStore.clear();
 		}
 		try {
 			await direct
@@ -451,6 +498,7 @@ const superuserCookie = (config: Config, caches: Caches): Promise<string | null>
 				.authWithPassword(config.superuserEmail!, config.superuserPassword!);
 			return direct.authStore.exportToCookie();
 		} catch (e) {
+			if ((e as { status?: number })?.status === 400) caches.adminRejectedAt = Date.now();
 			console.log('handlePocketbase: error authenticating superuser', e);
 			return null;
 		}
@@ -521,7 +569,7 @@ export const handlePocketbase = (config: UserConfig) => {
 
 	const handle: HandleConfig = async ({ event, resolve }) => {
 		// Handle admin URLs
-		if (event.url.pathname.startsWith(resolvedConfig.adminPath)) {
+		if (isUnder(event.url.pathname, resolvedConfig.adminPath)) {
 			if (
 				event.url.pathname === resolvedConfig.adminPath ||
 				event.url.pathname === `${resolvedConfig.adminPath}/` ||
@@ -581,17 +629,29 @@ export const handlePocketbase = (config: UserConfig) => {
 		forwardClientAddress(pb, address);
 
 		// What the response does with the session cookie: nothing when the request
-		// brought none.
-		let session: 'none' | 'renewed' | 'ended' = 'none';
-		pb.authStore.loadFromCookie(event.request.headers.get('cookie') || '');
+		// brought none, and nothing when PocketBase could not say whether the
+		// session is good.
+		let session: 'none' | 'renewed' | 'ended' | 'unknown' = 'none';
+		loadSession(pb.authStore, event.request.headers.get('cookie') || '');
 
 		if (pb.authStore.isValid) {
 			try {
 				await pb.collection('users').authRefresh();
 				session = 'renewed';
 			} catch (e) {
+				// Either way this request is nobody's: what the cookie says of the
+				// visitor is not signed, so it counts for nothing unverified.
 				pb.authStore.clear();
-				session = 'ended';
+				if (refusedByPocketbase(e)) {
+					session = 'ended';
+				} else {
+					// PocketBase is restarting, unreachable or rate limiting. The
+					// session may be perfectly good, so the cookie is left alone and
+					// the next request tries again. Clearing it here signed out
+					// everyone who made a request during a deploy.
+					session = 'unknown';
+					console.error('handlePocketbase: could not check the session', e);
+				}
 			}
 		} else if (pb.authStore.token) {
 			// An expired token: `isValid` is false, so it was never refreshed, and it
@@ -616,13 +676,22 @@ export const handlePocketbase = (config: UserConfig) => {
 		// client: see `superuserCookie`.
 		if (resolvedConfig.superuserEmail && resolvedConfig.superuserPassword) {
 			const cookie = await superuserCookie(resolvedConfig, caches);
-			if (cookie) admin.authStore.loadFromCookie(cookie);
+			if (cookie) {
+				admin.authStore.loadFromCookie(cookie);
+				// The SDK empties the store when PocketBase answers 401: the token
+				// was revoked (the password changed, a backup restored) though it
+				// has not expired. Forget it, so the next request signs in again
+				// and the app is not without its superuser until the token runs out.
+				admin.authStore.onChange((token) => {
+					if (!token && caches.adminCookie === cookie) caches.adminCookie = null;
+				});
+			}
 		}
 
 		forwardClientAddress(admin, address);
 
-		// Load the tables cache
-		if (!caches.tables.size) {
+		// Load the tables cache. Listing collections is for superusers only.
+		if (!caches.tables.size && admin.authStore.token) {
 			try {
 				const tables = await admin.collections.getFullList();
 				caches.tables = new Set(tables.map((table) => table.name));
@@ -634,20 +703,22 @@ export const handlePocketbase = (config: UserConfig) => {
 		// from the server after the auth flow is complete (auth-with-oauth2)
 		// So we intercept the response and login the user.
 		if (
-			event.url.pathname.startsWith('/api/oauth2-redirect') ||
-			event.url.pathname.startsWith('/api/collections/users/auth-methods') ||
-			event.url.pathname.startsWith('/api/collections/users/auth-with-oauth2') ||
-			event.url.pathname.startsWith('/api/realtime')
+			isUnder(event.url.pathname, '/api/oauth2-redirect') ||
+			isUnder(event.url.pathname, '/api/collections/users/auth-methods') ||
+			isUnder(event.url.pathname, '/api/collections/users/auth-with-oauth2') ||
+			isUnder(event.url.pathname, '/api/realtime')
 		) {
-			if (!event.url.pathname.startsWith('/api/collections/users/auth-with-oauth2')) {
+			if (!isUnder(event.url.pathname, '/api/collections/users/auth-with-oauth2')) {
 				return await handleApi(resolvedConfig, { event });
 			}
 
 			// Patch in to /api/collections/users/auth-with-oauth2
-			// Get the provider from the request body
-			const clonedReq = event.request.clone();
-			const body = await clonedReq.json();
-			const { provider } = body;
+			// Get the provider from the request body. A body that is not the JSON
+			// the SDK sends is PocketBase's to turn down, not ours to fail on.
+			let provider: unknown;
+			try {
+				({ provider } = await event.request.clone().json());
+			} catch {}
 
 			const res = await handleApi(resolvedConfig, { event });
 
@@ -671,32 +742,42 @@ export const handlePocketbase = (config: UserConfig) => {
 				oauthAccounts = await admin.collections.getOne('oauth_accounts');
 			} catch {}
 
-			if (oauthAccounts) {
-				let existing;
-
+			// PocketBase has signed the visitor in by now. Keeping a record of the
+			// provider account is bookkeeping on top: when it fails (a value too
+			// long for its field, PocketBase restarting) the sign-in still stands.
+			if (oauthAccounts && typeof provider === 'string') {
 				try {
-					existing = await admin
-						.collection('oauth_accounts')
-						.getFirstListItem(`user="${data.record.id}" && provider="${provider}"`);
-				} catch {}
+					let existing;
 
-				if (existing) {
-					await admin.collection('oauth_accounts').delete(existing.id);
+					try {
+						existing = await admin.collection('oauth_accounts').getFirstListItem(
+							admin.filter('user = {:user} && provider = {:provider}', {
+								user: data.record.id,
+								provider
+							})
+						);
+					} catch {}
+
+					if (existing) {
+						await admin.collection('oauth_accounts').delete(existing.id);
+					}
+
+					await admin.collection('oauth_accounts').create({
+						user: data.record.id,
+						providerId: data.meta.id,
+						provider,
+						accessToken: data.meta.accessToken,
+						refreshToken: data.meta.refreshToken,
+						avatarURL: data.meta.avatarURL,
+						expiry: data.meta.expiry,
+						email: data.meta.email,
+						name: data.meta.name,
+						username: data.meta.username,
+						rawUser: data.meta.rawUser
+					});
+				} catch (e) {
+					console.error('handlePocketbase: could not record the OAuth2 account', e);
 				}
-
-				await admin.collection('oauth_accounts').create({
-					user: data.record.id,
-					providerId: data.meta.id,
-					provider,
-					accessToken: data.meta.accessToken,
-					refreshToken: data.meta.refreshToken,
-					avatarURL: data.meta.avatarURL,
-					expiry: data.meta.expiry,
-					email: data.meta.email,
-					name: data.meta.name,
-					username: data.meta.username,
-					rawUser: data.meta.rawUser
-				});
 			}
 
 			let user = data.record;
@@ -708,8 +789,12 @@ export const handlePocketbase = (config: UserConfig) => {
 
 					// Don't update the user if the avatar already exists
 					if (!existingUser.avatar) {
-						// try downloading the avatar to a blob
-						const avatar = await fetch(data.meta.avatarURL);
+						// try downloading the avatar to a blob, without letting a slow
+						// host hold up the sign-in
+						const avatar = await fetch(data.meta.avatarURL, {
+							signal: AbortSignal.timeout(AVATAR_TIMEOUT)
+						});
+						if (!avatar.ok) throw new Error(`avatar: ${avatar.status}`);
 
 						// get the filename from the url
 						const filename = data.meta.avatarURL.split('/').pop();
@@ -760,13 +845,34 @@ export const handlePocketbase = (config: UserConfig) => {
 				return await handleApi(resolvedConfig, { event });
 			}
 
-			// Update last_used but don't wait for it
-			admin.collection(resolvedConfig.api.apiKeys.collection).update(keyId, {
-				last_used: new Date().toISOString()
-			});
+			// Update last_used but don't wait for it. Nothing awaits this promise,
+			// so a rejection left alone (the key deleted meanwhile, PocketBase
+			// restarting) is an unhandled one, and Node exits on those.
+			admin
+				.collection(resolvedConfig.api.apiKeys.collection)
+				.update(keyId, { last_used: new Date().toISOString() })
+				.catch(() => {});
 
 			event.request.headers.set('Authorization', token);
 			return await handleApi(resolvedConfig, { event });
+		}
+
+		// A protected page for a visitor whose session could not be checked: the
+		// login page would tell them they are signed out, and take their cookie.
+		if (
+			session === 'unknown' &&
+			protectedRouteRedirect({
+				routeId: event.route.id,
+				url: event.url,
+				protectedRoutes: resolvedConfig.auth.protectedRoutes,
+				loginPath: resolvedConfig.auth.loginPath,
+				authenticated: false
+			})
+		) {
+			return new Response('Service temporarily unavailable', {
+				status: 503,
+				headers: { 'retry-after': '5', 'cache-control': 'no-store' }
+			});
 		}
 
 		// Handle protected routes
@@ -781,23 +887,21 @@ export const handlePocketbase = (config: UserConfig) => {
 		if (redirect) return redirect;
 
 		// Load team if we have a team cookie and the teams table
-		if (caches.tables.has('teams') && pb.authStore.isValid) {
-			if (event.request.headers.get('cookie')?.includes('team')) {
-				const teamCookie = event.request.headers
-					.get('cookie')
-					?.split('; ')
-					.find((cookie) => cookie.startsWith('team='));
-				if (teamCookie) {
-					const teamId = teamCookie.split('=')[1];
-
-					try {
-						const membership = await admin
-							.collection('team_memberships')
-							.getFirstListItem(`team="${teamId}" && user="${pb.authStore.record?.id}"`);
-						event.locals.role = membership.role;
-						event.locals.team = teamId;
-					} catch {}
-				}
+		if (caches.tables.has('teams') && pb.authStore.isValid && pb.authStore.record?.id) {
+			const teamId = cookieParse(event.request.headers.get('cookie') || '').team;
+			if (typeof teamId === 'string' && teamId) {
+				try {
+					// The cookie is the visitor's to write, and this runs as the
+					// superuser: it goes in as a value, never as part of the filter.
+					const membership = await admin.collection('team_memberships').getFirstListItem(
+						admin.filter('team = {:team} && user = {:user}', {
+							team: teamId,
+							user: pb.authStore.record.id
+						})
+					);
+					event.locals.role = membership.role;
+					event.locals.team = teamId;
+				} catch {}
 			}
 		}
 
