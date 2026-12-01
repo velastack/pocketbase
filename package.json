@@ -1,6 +1,6 @@
 {
 	"name": "@velastack/pocketbase",
-	"version": "0.5.2",
+	"version": "0.5.3",
 	"description": "PocketBase bindings for SvelteKit: a hooks.server.ts middleware and type-safe collection schemas.",
 	"license": "MIT",
 	"repository": {
@@ -49,6 +49,11 @@
 			"types": "./dist/form.d.ts",
 			"svelte": "./dist/form.js",
 			"default": "./dist/form.js"
+		},
+		"./auth": {
+			"types": "./dist/auth.d.ts",
+			"svelte": "./dist/auth.js",
+			"default": "./dist/auth.js"
 		},
 		"./testing": {
 			"types": "./dist/testing.d.ts",

@@ -79,7 +79,7 @@ auth: {
 
 Unauthenticated requests to a protected route are redirected to `${loginPath}?redirect=...` and the `pb_auth` cookie is cleared.
 
-Routes are matched by `event.route.id`, which says where a page or an endpoint lives. It does not say that for a remote function. A `query` has no route id at all, and for a `form` or a `command` it is the page the browser says the call came from, in a header the browser writes. So `protectedRoutes` does not protect remote functions, whatever folder their file is in: check `locals.pb.authStore.isValid` in the function itself, before it touches `locals.admin`.
+Routes are matched by `event.route.id`, which says where a page or an endpoint lives. It does not say that for a remote function. A `query` has no route id at all, and for a `form` or a `command` it is the page the browser says the call came from, in a header the browser writes. So `protectedRoutes` does not protect remote functions, whatever folder their file is in: each one that needs a session calls [`requireUser()`](#requireuser) itself.
 
 ```ts
 handlePocketbase({
@@ -90,6 +90,40 @@ handlePocketbase({
 	}
 });
 ```
+
+### `requireUser()`
+
+```ts
+import { requireUser } from '@velastack/pocketbase/auth';
+```
+
+Returns the signed-in user of the current request, or throws `error(401)`. Call it first in every remote function that needs a session:
+
+```ts
+// src/routes/(app)/projects/projects.remote.ts
+import { command, getRequestEvent, query } from '$app/server';
+import { requireUser } from '@velastack/pocketbase/auth';
+
+export const myProjects = query(async () => {
+	const user = requireUser();
+	const { locals } = getRequestEvent();
+	return locals.pb
+		.collection('projects')
+		.getFullList({ filter: locals.pb.filter('owner = {:id}', { id: user.id }) });
+});
+
+export const changePassword = command(schema, async ({ password }) => {
+	const user = requireUser();
+	const { locals } = getRequestEvent();
+	await locals.admin.collection('users').update(user.id, { password, passwordConfirm: password });
+});
+```
+
+Why the function and not the hook: a remote function is an HTTP endpoint of its own (`/_app/remote/<hash>/<name>`), reachable from anywhere, and nothing in the request says where its file lives. With no session, a `command` in `src/routes/(app)` is turned away by `protectedRoutes` only when the caller's `x-sveltekit-pathname` header names a protected page. Send `/login` in that header, or leave it off, and the function runs; a `query` never sends it. SvelteKit's own documentation says the same: run the check inside the function, and never use `route`, `params` or `url` to decide what a caller may do.
+
+What it returns is the user `handlePocketbase` verified for this request: the record PocketBase gave back for the session token, not what the cookie claims. A forged or expired cookie, or a moment when PocketBase could not be asked, is no user, and a 401.
+
+It throws rather than redirects because a `command` cannot redirect. A function that has to work without a session (sign-in, sign-up, password reset) does not call it. Page `load` functions, form actions and `+server.ts` endpoints under a protected route do not need it: their route id is where they live.
 
 ### `api`
 
@@ -238,6 +272,7 @@ in the others' dependencies.
 | `@velastack/pocketbase/api-key` | `generateApiKeySecret`, `hashApiKey`, `verifyApiKey`                                                    | nothing (`node:crypto`)                 |
 | `@velastack/pocketbase/oauth`   | `describeConsent`, `decideConsent`, `introspectAccessToken`, `bearerToken`, `listGrants`, `revokeGrant` | nothing                                 |
 | `@velastack/pocketbase/form`    | `setDefaultData`, `setPocketbaseErrors`                                                                 | `sveltekit-superforms`                  |
+| `@velastack/pocketbase/auth`    | `requireUser`                                                                                           | `@sveltejs/kit` (Vite-only)             |
 | `@velastack/pocketbase/testing` | `TestContext` and the vitest augmentation                                                               | `@types/supertest`                      |
 
 `sveltekit-superforms` and `@types/supertest` are **optional** peer dependencies:
@@ -252,6 +287,9 @@ package for SSR rather than leaving it to Node. Plain Node, a vitest run without
 SvelteKit's plugin, or any other non-Vite loader fails on `$app/server`. If an
 unusual install (a pnpm workspace, a transitive-only dependency) still
 externalises it, add `@velastack/pocketbase` to `ssr.noExternal`.
+
+`/auth` is Vite-only for the same reason, with no extra dependency: it reads the
+current request with `getRequestEvent` from `$app/server`.
 
 Route-id helpers such as `Match<RouteId>` now live in
 [`@velastack/kit`](https://github.com/velastack/kit), which is backend-agnostic.
