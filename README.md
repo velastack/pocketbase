@@ -123,7 +123,9 @@ Why the function and not the hook: a remote function is an HTTP endpoint of its 
 
 What it returns is the user `handlePocketbase` verified for this request: the record PocketBase gave back for the session token, not what the cookie claims. A forged or expired cookie, or a moment when PocketBase could not be asked, is no user, and a 401.
 
-It throws rather than redirects because a `command` cannot redirect. A function that has to work without a session (sign-in, sign-up, password reset) does not call it. Page `load` functions, form actions and `+server.ts` endpoints under a protected route do not need it: their route id is where they live.
+It throws rather than redirects because a `command` cannot redirect. A function that has to work without a session (sign-in, sign-up, password reset) does not call it.
+
+Page `load` functions, form actions and `+server.ts` endpoints under a protected route are already protected, since their route id is where they live. It is still the way to get the user there: `locals.pb.authStore.record!` only tells the compiler there is one, and gives a record with no field types, where `requireUser()` checks and returns your own `users` record. The code `vela` generates uses it everywhere a session is needed.
 
 ### `api`
 
