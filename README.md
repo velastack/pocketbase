@@ -46,6 +46,12 @@ The middleware sets `event.locals.pb` (per-request user client) and `event.local
 
 Both have the SDK's auto-cancellation turned off. It aborts a pending request when another one to the same endpoint starts, which suits a browser re-running a search as someone types, but on the server it made a `Promise.all` of several `create` calls to one collection fail with "The request was aborted". Overlapping requests on `locals.pb` and `locals.admin` all run to completion.
 
+The visitor's session is the `pb_auth` cookie. On every request the middleware refreshes its token and writes the cookie again, with the new token and that token's expiry, so a session ends when it has gone unused for the `users` collection's token duration (5 days by default), not that long after sign-in. A cookie whose token has expired, or which PocketBase no longer accepts, is cleared, and `locals.pb` starts signed out. The cookie is written through `event.cookies` before the route runs, so a route that sets or deletes `pb_auth` itself (sign-in, logout) has the last word.
+
+What the cookie says about the visitor is never used unchecked: only its token is signed, and `locals.pb.authStore.record` is what PocketBase returned for that token on this request. So when PocketBase cannot be asked (it is restarting, unreachable, or rate limiting the refresh) the request runs signed out, and the cookie is left as it was for the next one. A protected route answers `503` with `Retry-After` in that case, not the redirect to the login page, which would clear the cookie and tell the visitor they had been signed out.
+
+Code that signs a visitor in should give the cookie its token's expiry and no longer `maxAge`. PocketBase answers 401 to any request that carries an expired token, sign-in and password reset included, so a cookie that outlives its token must never be sent on.
+
 The superuser signs in once per process, straight against `pocketbaseUrl` with the global fetch, and the session is refreshed an hour before it expires. Its calls on `event.locals.admin` carry the visitor's address in `X-Forwarded-For`, but the sign-in itself never does, so PocketBase does not record the superuser as logging in from wherever a visitor happened to be.
 
 It does not read the app's name or URL from PocketBase settings. VelaStack apps keep those in code, in `src/lib/site.ts`, and `vela dev` / `vela deploy` copy the name into PocketBase's `meta.appName` for its own emails. Before 0.3.0 the middleware also set `event.locals.meta` from PocketBase's settings; import `site` from `#lib/site.js` instead.
@@ -73,6 +79,8 @@ auth: {
 
 Unauthenticated requests to a protected route are redirected to `${loginPath}?redirect=...` and the `pb_auth` cookie is cleared.
 
+Routes are matched by `event.route.id`, which says where a page or an endpoint lives. It does not say that for a remote function. A `query` has no route id at all, and for a `form` or a `command` it is the page the browser says the call came from, in a header the browser writes. So `protectedRoutes` does not protect remote functions, whatever folder their file is in: check `locals.pb.authStore.isValid` in the function itself, before it touches `locals.admin`.
+
 ```ts
 handlePocketbase({
 	pocketbaseUrl: POCKETBASE_URL,
@@ -95,7 +103,11 @@ api: {
 }
 ```
 
-When `api.enabled` is `true`, PocketBase API routes (`/api/batch`, `/api/collections`, `/api/realtime`, `/api/files`, `/api/settings`, `/api/logs`, `/api/crons`, `/api/backups`, `/api/health`) are proxied through SvelteKit. When `apiKeys.enabled` is also `true`, requests with `Authorization: Bearer <keyId>.<secret>` are authenticated against the configured collection and rewritten to an impersonated user token.
+When `api.enabled` is `true`, PocketBase API routes (`/api/batch`, `/api/collections`, `/api/realtime`, `/api/files`, `/api/settings`, `/api/logs`, `/api/crons`, `/api/backups`, `/api/health`) are proxied through SvelteKit. A route is one of those paths or anything below it: `/api/healthcheck` and `/administrators` are the app's own. When `apiKeys.enabled` is also `true`, requests with `Authorization: Bearer <keyId>.<secret>` are authenticated against the configured collection and rewritten to an impersonated user token.
+
+The key is read from the collection and its secret checked on every request, so deleting a key or changing its `key_hash` takes effect at once. Only the impersonated session is reused between requests, and it is replaced before it expires.
+
+`api.enabled: false` keeps PocketBase's API off the app's own `/api` paths. It is not a wall around PocketBase: the admin path proxies all of it (`/admin/api/...`), because the dashboard and `locals.pb` both go that way. What a visitor can read or write is decided by the collections' API rules, as always.
 
 #### Key hashing
 
