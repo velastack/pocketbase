@@ -60,7 +60,14 @@ const cookieValues = (header: string, name: string): string[] =>
  * and the first of all when none does.
  */
 export const loadSession = (store: SvelteKitAuthStore, header: string): void => {
-	store.loadFromCookie(header);
+	try {
+		store.loadFromCookie(header);
+	} catch {
+		// pocketbase-sveltekit 0.29.0 and earlier throw on a cookie whose value
+		// is the JSON `null`. A cookie is the browser's to send: it never gets
+		// to be a 500.
+		store.clear();
+	}
 	if (store.isValid) return;
 
 	for (const value of cookieValues(header, SESSION_COOKIE).slice(1)) {

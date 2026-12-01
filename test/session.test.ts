@@ -259,6 +259,9 @@ describe('a session cookie that is no longer good', () => {
 	it.each([
 		['not JSON', 'pb_auth=%7Bnope'],
 		['a JSON string', `pb_auth=${encodeURIComponent('"token"')}`],
+		['JSON null', 'pb_auth=null'],
+		['a JSON array', 'pb_auth=%5B%5D'],
+		['a record that is not an object', `pb_auth=${encodeURIComponent('{"token":"","record":7}')}`],
 		['a token that is a number', `pb_auth=${encodeURIComponent('{"token":42}')}`],
 		['a broken escape', 'pb_auth=%E0%A4%A'],
 		['empty', 'pb_auth=']
