@@ -79,7 +79,7 @@ auth: {
 
 Unauthenticated requests to a protected route are redirected to `${loginPath}?redirect=...` and the `pb_auth` cookie is cleared.
 
-Routes are matched by `event.route.id`, which SvelteKit sets for pages and endpoints only. A remote function (`query`, `form`, `command`) has no route id wherever its file lives, so it is not covered: check `locals.pb.authStore.isValid` in the function, and never reach for `locals.admin` in one on the strength of the folder it is in.
+Routes are matched by `event.route.id`, which says where a page or an endpoint lives. It does not say that for a remote function. A `query` has no route id at all, and for a `form` or a `command` it is the page the browser says the call came from, in a header the browser writes. So `protectedRoutes` does not protect remote functions, whatever folder their file is in: check `locals.pb.authStore.isValid` in the function itself, before it touches `locals.admin`.
 
 ```ts
 handlePocketbase({
