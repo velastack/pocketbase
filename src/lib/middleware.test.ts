@@ -813,24 +813,44 @@ describe('handlePocketbase keeps the session cookie in step with its token', () 
 		expect(cookie).not.toMatch(/max-age/i);
 		expect(cookie).toMatch(/; Path=\/(;|$)/);
 		expect(cookie).toContain('; HttpOnly');
-		expect(cookie).toContain('; Secure');
 		expect(cookie).toContain('; SameSite=Lax');
 	});
 
-	it('writes the cookie without Secure in dev, as the sign-in pages do', async () => {
-		vi.stubEnv('NODE_ENV', 'development');
-		const current = makeToken(60 * 60);
-		const pocketbase = makePocketbase([current]);
-		const event = withPocketbase(
-			makeEvent('/', '/', { cookie: cookieHeader(current) }),
-			pocketbase
-		);
+	it.each(['development', 'test', 'production'])(
+		'leaves Secure to SvelteKit when NODE_ENV is %s',
+		async (env) => {
+			// SvelteKit turns it on unless the app runs in dev or on localhost over
+			// http, and its dev server does not always run with NODE_ENV=development.
+			// Set from NODE_ENV here, the cookie came back Secure over plain http
+			// under `vela test:server`, and the client dropped it.
+			vi.stubEnv('NODE_ENV', env);
+			const live = makeToken(60 * 60);
+			const set = vi.fn();
+			const remove = vi.fn();
+			const cookies = { set, delete: remove } as unknown as RequestEvent['cookies'];
 
-		const { res } = await runHandle(handlePocketbase(config), event);
+			await runHandle(handlePocketbase(config), {
+				...withPocketbase(
+					makeEvent('/', '/', { cookie: cookieHeader(live) }),
+					makePocketbase([live])
+				),
+				cookies,
+				locals: {}
+			} as RequestEvent).catch(() => {});
+			await runHandle(handlePocketbase(config), {
+				...makeEvent('/', '/', { cookie: cookieHeader(makeToken(-60)) }),
+				cookies,
+				locals: {}
+			} as RequestEvent).catch(() => {});
 
-		expect(sessionCookies(res)).toHaveLength(1);
-		expect(sessionCookies(res)[0]).not.toContain('Secure');
-	});
+			expect(set).toHaveBeenCalledTimes(1);
+			expect(remove).toHaveBeenCalledTimes(1);
+			for (const options of [set.mock.calls[0]![2], remove.mock.calls[0]![1]]) {
+				expect(options).toMatchObject({ path: '/', httpOnly: true, sameSite: 'lax' });
+				expect(options).not.toHaveProperty('secure');
+			}
+		}
+	);
 
 	it('keeps a record that the SDK could not write as a cookie itself', async () => {
 		// `authStore.getCookie()` cuts this record at the `=` and throws on the name.

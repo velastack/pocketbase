@@ -559,13 +559,16 @@ export const handlePocketbase = (config: UserConfig) => {
 		resolvedConfig.adminPath = resolvedConfig.pocketbaseUrl + '/';
 	}
 
-	/** The attributes `pb_auth` is written with, as the generated sign-in pages do. */
-	const sessionCookie = {
-		path: '/',
-		httpOnly: true,
-		sameSite: 'lax',
-		secure: !isDevMode
-	} as const;
+	/**
+	 * The attributes `pb_auth` is written with through `event.cookies`, as the
+	 * generated sign-in pages do. `secure` is not among them: SvelteKit sets it
+	 * itself, on unless the app runs in dev or on http://localhost, which is
+	 * what `!dev` gives the sign-in pages. Deciding it here from `NODE_ENV`
+	 * disagreed with that whenever a dev server ran under another `NODE_ENV`
+	 * (`vela test:server`): the cookie came back `Secure` over plain http, the
+	 * client dropped it, and the visitor was signed out by their second request.
+	 */
+	const sessionCookie = { path: '/', httpOnly: true, sameSite: 'lax' } as const;
 
 	const handle: HandleConfig = async ({ event, resolve }) => {
 		// Handle admin URLs
@@ -810,7 +813,10 @@ export const handlePocketbase = (config: UserConfig) => {
 
 			// No `maxAge`: `exportToCookie` has the cookie expire with its token.
 			pb.authStore.save(data.token, user);
-			res.headers.set('set-cookie', pb.authStore.exportToCookie(sessionCookie));
+			res.headers.set(
+				'set-cookie',
+				pb.authStore.exportToCookie({ ...sessionCookie, secure: !isDevMode })
+			);
 
 			return res;
 		}
