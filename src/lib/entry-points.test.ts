@@ -44,3 +44,24 @@ describe('/form is Vite-only', () => {
 		});
 	});
 });
+
+// /auth reads the current request with `getRequestEvent` from `$app/server`,
+// so it is Vite-only for the same reason.
+const AUTH_ENTRY = '../../dist/auth.js';
+
+describe('/auth is Vite-only', () => {
+	it('rejects under plain Node on $app/server', async () => {
+		// (the import is this package's own here, so the wording is the test
+		// runner's and not Node's: either way it is `$app/server` that is missing)
+		await expect(import(/* @vite-ignore */ AUTH_ENTRY)).rejects.toThrow(/\$app\/server/);
+	});
+
+	it('has a svelte export condition, so vite-plugin-svelte bundles it for SSR', () => {
+		const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+		expect(pkg.exports['./auth']).toEqual({
+			types: './dist/auth.d.ts',
+			svelte: './dist/auth.js',
+			default: './dist/auth.js'
+		});
+	});
+});
