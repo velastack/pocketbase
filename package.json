@@ -81,7 +81,7 @@
 		"@sveltejs/kit": "^3.0.0",
 		"@types/node": "^26.5.1",
 		"@types/supertest": "^7.2.1",
-		"pocketbase-server": "^0.42.3",
+		"pocketbase-server": "^1.0.9",
 		"pocketbase-sveltekit": "^0.29.1",
 		"prettier": "^3.4.2",
 		"publint": "^0.3.2",
