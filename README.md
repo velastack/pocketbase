@@ -8,7 +8,7 @@ PocketBase bindings for SvelteKit. Provides a `hooks.server.ts` middleware that 
 npm install @velastack/pocketbase
 ```
 
-Requires SvelteKit 3 and Node 22.17 or later. SvelteKit 2 projects stay on
+Requires SvelteKit 3 and Node 24.22 or later. SvelteKit 2 projects stay on
 `@velastack/pocketbase@^0.3`.
 
 ## Quick start
