@@ -1,6 +1,6 @@
 {
 	"name": "@velastack/pocketbase",
-	"version": "0.5.3",
+	"version": "0.5.4",
 	"description": "PocketBase bindings for SvelteKit: a hooks.server.ts middleware and type-safe collection schemas.",
 	"license": "MIT",
 	"repository": {
@@ -61,12 +61,12 @@
 		}
 	},
 	"dependencies": {
-		"@velastack/kit": "^0.4.2"
+		"@velastack/kit": "^0.4.3"
 	},
 	"peerDependencies": {
 		"@sveltejs/kit": "^3.0.0",
 		"@types/supertest": "^6.0.0 || ^7.0.0",
-		"pocketbase-sveltekit": "^0.28.0 || ^0.29.0",
+		"pocketbase-sveltekit": "^0.28.0 || ^0.29.0 || ^0.30.0",
 		"sveltekit-superforms": "^3.0.0-next.1"
 	},
 	"peerDependenciesMeta": {
@@ -82,7 +82,7 @@
 		"@types/node": "^26.5.1",
 		"@types/supertest": "^7.2.1",
 		"pocketbase-server": "^0.42.3",
-		"pocketbase-sveltekit": "^0.29.1",
+		"pocketbase-sveltekit": "^0.30.0",
 		"prettier": "^3.4.2",
 		"publint": "^0.3.2",
 		"sveltekit-superforms": "3.1.0",
